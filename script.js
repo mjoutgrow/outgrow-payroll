@@ -966,16 +966,24 @@ function pdfDurationToMinutes(value){
 function pdfClockTo24(value){
   const cleaned = String(value || "").replace(/\s+/g," ").trim();
   if(!cleaned) return "";
-  try{
-    return normalizeTimeInput(convertTo24Hour(cleaned));
-  } catch(e){
-    return "";
-  }
+  // First handle PDF text such as "7:00:00 PM", then normalize to HH:MM.
+  return normalizeTimeInput(cleaned);
+}
+
+function normalizeEmployeeKey(value){
+  return String(value || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g,"")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g," ")
+    .trim()
+    .replace(/\s+/g," ");
 }
 
 function importAttendancePDF(event){
   const file = event.target.files && event.target.files[0];
   if(!file) return;
+
   if(!window.pdfjsLib){
     alert("PDF reader could not load. Check your internet connection and try again.");
     event.target.value = "";
@@ -986,6 +994,7 @@ function importAttendancePDF(event){
     "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
 
   const reader = new FileReader();
+
   reader.onload = async function(){
     try{
       const pdf = await pdfjsLib.getDocument({data:new Uint8Array(reader.result)}).promise;
@@ -998,6 +1007,7 @@ function importAttendancePDF(event){
         const page = await pdf.getPage(pageNo);
         const viewport = page.getViewport({scale:1});
         const content = await page.getTextContent();
+
         const items = content.items
           .filter(item => item.str && item.str.trim())
           .map(item => ({
@@ -1007,11 +1017,17 @@ function importAttendancePDF(event){
             width:item.width || 0
           }));
 
-        // Read all date headings in the PDF's daily attendance header.
-        const headerItems = items.filter(item => item.y >= 54 && item.y <= 60 && item.x > 75)
+        // The supplied team-summary PDF has 17 daily date headings.
+        // Keep each text fragment's x-position so columns can be read accurately.
+        const headerItems = items
+          .filter(item => item.y >= 54 && item.y <= 60 && item.x > 75)
           .sort((a,b)=>a.x-b.x);
+
         const headerText = headerItems.map(item=>item.text).join(" ");
-        const dateMatches = [...headerText.matchAll(/(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2}),\s+(\d{4})/gi)];
+        const dateMatches = [...headerText.matchAll(
+          /(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2}),\s+(\d{4})/gi
+        )];
+
         const dates = dateMatches.map(match=>{
           const month = String(new Date(`${match[1]} 1, ${match[3]}`).getMonth()+1).padStart(2,"0");
           return `${match[3]}-${month}-${String(match[2]).padStart(2,"0")}`;
@@ -1021,9 +1037,24 @@ function importAttendancePDF(event){
           throw new Error("Could not read the daily date headings. Please use the team-summary DTR PDF format.");
         }
 
-        // Employee names are on the left; combine all text fragments on each name line.
-        const nameItems = items.filter(item => item.x < 66 && item.y >= 60 && item.y < viewport.height - 30)
+        // Actual supplied PDF geometry: 17 daily groups at approximately 38.2 points each.
+        // First daily group's time-in begins at x≈71.1; weekly totals are after x≈720.
+        const firstDayBase = 69.6;
+        const dayStep = 38.2;
+        const fieldRanges = {
+          timeIn:[1.0,8.8],
+          timeOut:[9.5,16.5],
+          late:[18.5,22.5],
+          break:[23.0,27.5],
+          idle:[28.5,32.5],
+          total:[33.5,37.5]
+        };
+
+        // Employee names are printed on the left side of each attendance row.
+        const nameItems = items
+          .filter(item => item.x < 66 && item.y >= 60 && item.y < viewport.height - 30)
           .sort((a,b)=>a.y-b.y || a.x-b.x);
+
         const nameRows = [];
         nameItems.forEach(item=>{
           const existing = nameRows.find(row => Math.abs(row.y-item.y) < 0.55);
@@ -1031,30 +1062,30 @@ function importAttendancePDF(event){
           else nameRows.push({y:item.y,parts:[item]});
         });
 
-        // This DTR uses 12 daily groups across a 792-point landscape page.
-        // Each day is 52.8 points wide. The previous importer used 38.2 points,
-        // which shifted the fields and caused most employees/days to be missed.
-        const dayStep = 52.8;
-        const firstDayBase = 76.4;
-        const fieldRanges = {
-          timeIn:[1.5,13.5],
-          timeOut:[15.0,24.5],
-          late:[26.0,32.0],
-          break:[32.5,39.5],
-          idle:[40.0,45.5],
-          total:[46.0,52.0]
-        };
-        const dateCount = dates.length;
-
         for(const nameRow of nameRows){
-          const employeeName = nameRow.parts.sort((a,b)=>a.x-b.x)
-            .map(p=>p.text).join(" ").replace(/\s+/g," ").trim();
-          if(!employeeName || /^(AGENT|CUT OFF|WEEKLY TOTAL)$/i.test(employeeName) || /^(January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2}[-–]\d{1,2},?\s+\d{4}$/i.test(employeeName)) continue;
+          const employeeName = nameRow.parts
+            .sort((a,b)=>a.x-b.x)
+            .map(p=>p.text)
+            .join(" ")
+            .replace(/\s+/g," ")
+            .trim();
+
+          if(!employeeName ||
+             /^(AGENT|CUT OFF|WEEKLY TOTAL)$/i.test(employeeName) ||
+             /^(January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2}[-–]\d{1,2},?\s+\d{4}$/i.test(employeeName)){
+            continue;
+          }
 
           employeeNamesInPdf.add(employeeName);
-          // Name and attendance text share the same printed row. A 1-point
-          // tolerance accommodates small PDF text-baseline differences.
-          const rowItems = items.filter(item => item.x >= 75 && item.x < 744 && Math.abs(item.y-nameRow.y) < 1.0);
+
+          // Include the first time-in fragments (x≈71) and all daily columns,
+          // but exclude the weekly summary columns at the far right.
+          const rowItems = items.filter(item =>
+            item.x >= 69.5 &&
+            item.x < 719.5 &&
+            Math.abs(item.y-nameRow.y) < 1.0
+          );
+
           if(!rowItems.length) continue;
 
           const readField = (base, field) => {
@@ -1068,18 +1099,18 @@ function importAttendancePDF(event){
               .trim();
           };
 
-          for(let day=0; day<dateCount; day++){
+          for(let day=0; day<dates.length; day++){
             const baseX = firstDayBase + day*dayStep;
-            const totalText = readField(baseX,"total");
-            const totalMinutes = pdfDurationToMinutes(totalText);
+            const totalMinutes = pdfDurationToMinutes(readField(baseX,"total"));
+
+            // Empty days and zero-hour days are not attendance records.
             if(totalMinutes === null || totalMinutes <= 0) continue;
 
             const timeIn = pdfClockTo24(readField(baseX,"timeIn"));
             const timeOut = pdfClockTo24(readField(baseX,"timeOut"));
-            // A positive total without both clock times is not safe to import.
-            // Count it as a parse warning instead of creating a misleading row.
+
             if(!timeIn || !timeOut){
-              employeeCounts[employeeName] = employeeCounts[employeeName] || {records:0, warnings:0};
+              employeeCounts[employeeName] = employeeCounts[employeeName] || {records:0,warnings:0};
               employeeCounts[employeeName].warnings++;
               continue;
             }
@@ -1101,10 +1132,12 @@ function importAttendancePDF(event){
               timeIn,
               timeOut
             });
+
             employeeCounts[employeeName] = employeeCounts[employeeName] || {records:0,warnings:0};
             employeeCounts[employeeName].records++;
           }
         }
+
         pageDates = dates;
       }
 
@@ -1112,61 +1145,107 @@ function importAttendancePDF(event){
         throw new Error("No complete attendance entries were detected. The PDF may have a different layout or be image-only.");
       }
 
+      // Match employee names without being tripped up by accents or punctuation.
+      const employeeMap = new Map(
+        employees.map(emp=>[normalizeEmployeeKey(emp.name),emp])
+      );
+
       const matched = [];
       const unknown = new Set();
+
       extracted.forEach(item=>{
-        const emp = employees.find(e=>e.name.trim().toLowerCase() === item.name.trim().toLowerCase());
-        if(!emp){ unknown.add(item.name); return; }
+        const emp = employeeMap.get(normalizeEmployeeKey(item.name));
+        if(!emp){
+          unknown.add(item.name);
+          return;
+        }
+
+        // Use the payroll employee's saved spelling as the canonical name.
+        item.name = emp.name;
         item.salary = (item.minutes/60 * (+emp.rate || 0)).toFixed(2);
         item.dollar = (item.minutes/60 * (+emp.dollarRate || 0)).toFixed(2);
         matched.push(item);
       });
 
-      const duplicateKeys = new Set(data.map(d=>`${d.name.toLowerCase()}|${d.date}`));
-      const duplicates = matched.filter(item=>duplicateKeys.has(`${item.name.toLowerCase()}|${item.date}`));
+      // Existing employee/date pairs are UPDATED, not silently discarded.
+      // This lets a corrected PDF replace previously imported attendance values
+      // without creating duplicate records.
+      const existingIndex = new Map();
+      data.forEach((record,index)=>{
+        const key = `${normalizeEmployeeKey(record.name)}|${record.date}`;
+        if(!existingIndex.has(key)) existingIndex.set(key,index);
+      });
+
+      const updates = [];
+      const additions = [];
       const seenInFile = new Set();
-      const unique = matched.filter(item=>{
-        const key = `${item.name.toLowerCase()}|${item.date}`;
-        if(duplicateKeys.has(key) || seenInFile.has(key)) return false;
+
+      matched.forEach(item=>{
+        const key = `${normalizeEmployeeKey(item.name)}|${item.date}`;
+        if(seenInFile.has(key)) return;
         seenInFile.add(key);
-        return true;
+
+        if(existingIndex.has(key)){
+          updates.push({index:existingIndex.get(key),item});
+        }else{
+          additions.push(item);
+        }
       });
 
       const dateRange = pageDates.length
-        ? `${pageDates[0]} to ${pageDates[pageDates.length-1]}` : "dates found in PDF";
-      const countLines = Object.entries(employeeCounts)
-        .map(([name,count])=>`${name}: ${count.records} day(s)${count.warnings ? `, ${count.warnings} incomplete` : ""}`);
-      const preview = `PDF attendance detected.\nDate columns: ${dateRange}\n` +
-        `Employees detected: ${employeeNamesInPdf.size}\n` +
-        `Complete attendance entries: ${extracted.length}\n` +
-        `New records ready: ${unique.length}\nDuplicate employee/date entries skipped: ${duplicates.length}\n` +
-        `Employees not found in payroll list: ${unknown.size}\n` +
-        (countLines.length ? `\nRecords per employee:\n${countLines.join("\n")}\n` : "") +
-        (unknown.size ? `\nUnmatched names:\n${[...unknown].slice(0,10).join("\n")}\n` : "") +
-        `\nImport the matched records now?`;
+        ? `${pageDates[0]} to ${pageDates[pageDates.length-1]}`
+        : "dates found in PDF";
 
-      if(!unique.length){
-        alert(preview + "\n\nNo new matched records to import.");
+      const countLines = Object.entries(employeeCounts)
+        .map(([name,count]) =>
+          `${name}: ${count.records} day(s)${count.warnings ? `, ${count.warnings} incomplete` : ""}`
+        );
+
+      const preview =
+        `PDF attendance detected.\n`+
+        `Date columns: ${dateRange}\n`+
+        `Employees detected: ${employeeNamesInPdf.size}\n`+
+        `Complete attendance entries: ${extracted.length}\n`+
+        `New records to add: ${additions.length}\n`+
+        `Existing records to update: ${updates.length}\n`+
+        `Employees not found in payroll list: ${unknown.size}\n`+
+        (countLines.length ? `\nRecords per employee:\n${countLines.join("\n")}\n` : "")+
+        (unknown.size ? `\nUnmatched names:\n${[...unknown].slice(0,15).join("\n")}\n` : "")+
+        `\nContinue? Existing matching records will be replaced with the PDF values.`;
+
+      if(!additions.length && !updates.length){
+        alert(preview + "\n\nThere are no matched records to import.");
         return;
       }
+
       if(!confirm(preview)) return;
 
-      unique.reverse().forEach(item=>data.unshift(item));
+      // Replace existing records from highest index down, then add genuinely new rows.
+      updates.sort((a,b)=>b.index-a.index).forEach(({index,item})=>{
+        data[index] = item;
+      });
+      additions.reverse().forEach(item=>data.unshift(item));
+
       saveAll();
       render();
-      alert(`Imported ${unique.length} attendance record(s) from PDF.` +
-        (duplicates.length ? `\nSkipped duplicates: ${duplicates.length}.` : "") +
-        (unknown.size ? `\nUnmatched employees: ${unknown.size}.` : ""));
-    } catch(err){
+
+      alert(
+        `PDF import completed.\nAdded: ${additions.length}\nUpdated: ${updates.length}`+
+        (unknown.size ? `\nUnmatched employees: ${unknown.size}.` : "")
+      );
+    }catch(err){
+      console.error("PDF attendance import error:",err);
       alert("PDF import failed: " + err.message);
-    } finally {
+    }finally{
       event.target.value = "";
     }
   };
+
   reader.onerror = ()=>{
     alert("Unable to read the selected PDF file.");
     event.target.value = "";
   };
+
   reader.readAsArrayBuffer(file);
 }
 

@@ -1002,6 +1002,8 @@ function importAttendancePDF(event){
       let pageDates = [];
       const employeeCounts = {};
       const employeeNamesInPdf = new Set();
+      let reconciledEntries = 0;
+      const reconciliationErrors = [];
 
       for(let pageNo = 1; pageNo <= pdf.numPages; pageNo++){
         const page = await pdf.getPage(pageNo);
@@ -1148,7 +1150,7 @@ function importAttendancePDF(event){
           // but exclude the weekly summary columns at the far right.
           const rowItems = items.filter(item =>
             item.x >= 69.5 &&
-            item.x < 716.0 && // exclude weekly summary columns after the 14th daily group
+            item.x < 744.0 && // include weekly summary fields for reconciliation; daily ranges remain separate
             Math.abs(item.y-nameRow.y) < 1.0
           );
 
@@ -1165,45 +1167,101 @@ function importAttendancePDF(event){
               .trim();
           };
 
+          const dailyEntries = [];
+          const missingTotalCandidates = [];
+
           for(let day=0; day<dates.length; day++){
-            const totalMinutes = pdfDurationToMinutes(readField(day,"total"));
-
-            // Empty days and zero-hour days are not attendance records.
-            if(totalMinutes === null || totalMinutes <= 0) continue;
-
+            const totalText = readField(day,"total");
+            const totalMinutes = pdfDurationToMinutes(totalText);
             const timeIn = pdfClockTo24(readField(day,"timeIn"));
             const timeOut = pdfClockTo24(readField(day,"timeOut"));
+
+            if(totalMinutes === null || totalMinutes <= 0){
+              if(timeIn && timeOut){
+                missingTotalCandidates.push({
+                  name:employeeName,
+                  date:dates[day],
+                  timeIn,
+                  timeOut,
+                  minutes:null,
+                  hours:0,
+                  late:pdfDurationToMinutes(readField(day,"late")) || 0,
+                  break:pdfDurationToMinutes(readField(day,"break")) || 0,
+                  mia:pdfDurationToMinutes(readField(day,"idle")) || 0,
+                  salary:0,
+                  dollar:0
+                });
+              }
+              continue;
+            }
 
             if(!timeIn || !timeOut){
               employeeCounts[employeeName] = employeeCounts[employeeName] || {records:0,warnings:0};
               employeeCounts[employeeName].warnings++;
+              reconciliationErrors.push(
+                `${employeeName} (${dates[day]}): daily total ${totalText} was found but Time In/Time Out could not be read`
+              );
               continue;
             }
 
-            const lateMinutes = pdfDurationToMinutes(readField(day,"late")) || 0;
-            const breakMinutes = pdfDurationToMinutes(readField(day,"break")) || 0;
-            const idleMinutes = pdfDurationToMinutes(readField(day,"idle")) || 0;
-
-            extracted.push({
+            dailyEntries.push({
               name:employeeName,
               date:dates[day],
               minutes:totalMinutes,
               hours:totalMinutes/60,
-              late:lateMinutes,
-              break:breakMinutes,
-              mia:idleMinutes,
+              late:pdfDurationToMinutes(readField(day,"late")) || 0,
+              break:pdfDurationToMinutes(readField(day,"break")) || 0,
+              mia:pdfDurationToMinutes(readField(day,"idle")) || 0,
               salary:0,
               dollar:0,
               timeIn,
               timeOut
             });
+          }
 
+          // Read the independent weekly total at the far right of the PDF.
+          const weeklyTotalText = rowItems
+            .filter(item => item.x >= 733 && item.x < 742)
+            .sort((a,b)=>a.x-b.x)
+            .map(item=>item.text)
+            .join(" ")
+            .replace(/\s+/g," ")
+            .trim();
+          const weeklyTotalMinutes = pdfDurationToMinutes(weeklyTotalText);
+          const extractedDailyMinutes = dailyEntries.reduce((sum,item)=>sum+item.minutes,0);
+
+          if(weeklyTotalMinutes !== null && extractedDailyMinutes !== weeklyTotalMinutes){
+            const difference = weeklyTotalMinutes - extractedDailyMinutes;
+
+            if(difference > 0 && missingTotalCandidates.length === 1){
+              const repaired = missingTotalCandidates[0];
+              repaired.minutes = difference;
+              repaired.hours = difference/60;
+              dailyEntries.push(repaired);
+              reconciledEntries++;
+            }else{
+              reconciliationErrors.push(
+                `${employeeName}: PDF weekly total ${weeklyTotalText || "unreadable"} does not match extracted daily total ${Math.floor(extractedDailyMinutes/60)}:${String(extractedDailyMinutes%60).padStart(2,"0")}`
+              );
+            }
+          }
+
+          dailyEntries.forEach(item=>{
+            extracted.push(item);
             employeeCounts[employeeName] = employeeCounts[employeeName] || {records:0,warnings:0};
             employeeCounts[employeeName].records++;
-          }
+          });
         }
 
         pageDates = dates;
+      }
+
+      if(reconciliationErrors.length){
+        throw new Error(
+          "Attendance totals did not reconcile with the PDF weekly totals. No records were imported.\\n\\n" +
+          reconciliationErrors.slice(0,12).join("\n") +
+          (reconciliationErrors.length > 12 ? `\n...and ${reconciliationErrors.length-12} more issue(s).` : "")
+        );
       }
 
       if(!extracted.length){
@@ -1274,6 +1332,7 @@ function importAttendancePDF(event){
         `New records to add: ${additions.length}\n`+
         `Existing records to update: ${updates.length}\n`+
         `Employees not found in payroll list: ${unknown.size}\n`+
+        `Daily entries recovered using PDF weekly totals: ${reconciledEntries}\n`+
         (countLines.length ? `\nRecords per employee:\n${countLines.join("\n")}\n` : "")+
         (unknown.size ? `\nUnmatched names:\n${[...unknown].slice(0,15).join("\n")}\n` : "")+
         `\nContinue? Existing matching records will be replaced with the PDF values.`;

@@ -932,8 +932,8 @@ function formatCutoffFilename(cutoff){
   // Parse YYYY-MM-DD as calendar values, not Date("YYYY-MM-DD").
   // Date-only ISO strings are treated as UTC and can shift one day
   // backward on computers in time zones west of UTC.
-  const startMatch = parts[0].trim().match(/^(\\d{4})-(\\d{2})-(\\d{2})$/);
-  const endMatch = parts[1].trim().match(/^(\\d{4})-(\\d{2})-(\\d{2})$/);
+  const startMatch = parts[0].trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const endMatch = parts[1].trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if(!startMatch || !endMatch) return "weekly_cutoff.csv";
 
   const year = Number(startMatch[1]);
@@ -1017,15 +1017,16 @@ function importAttendancePDF(event){
             width:item.width || 0
           }));
 
-        // The supplied team-summary PDF has 17 daily date headings.
-        // Keep each text fragment's x-position so columns can be read accurately.
+        // Read the date headings and the actual daily column headers from this PDF.
+        // Do not assume a fixed number of days or a fixed horizontal spacing:
+        // this report has 14 daily groups, each wider than the old 17-day layout.
         const headerItems = items
           .filter(item => item.y >= 54 && item.y <= 60 && item.x > 75)
           .sort((a,b)=>a.x-b.x);
 
         const headerText = headerItems.map(item=>item.text).join(" ");
         const dateMatches = [...headerText.matchAll(
-          /(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2}),\s+(\d{4})/gi
+          /(January|February|March|April|May|June|July|August|September|October|November|December)\s+(?:(?:MONDAY|TUESDAY|WEDNESDAY|THURSDAY|FRIDAY|SATURDAY|SUNDAY)\s+)?(\d{1,2}),\s+(?:LATE\s+)?(\d{4})/gi
         )];
 
         const dates = dateMatches.map(match=>{
@@ -1037,18 +1038,72 @@ function importAttendancePDF(event){
           throw new Error("Could not read the daily date headings. Please use the team-summary DTR PDF format.");
         }
 
-        // Actual supplied PDF geometry: 17 daily groups at approximately 38.2 points each.
-        // First daily group's time-in begins at x≈71.1; weekly totals are after x≈720.
-        const firstDayBase = 69.6;
-        const dayStep = 38.2;
-        const fieldRanges = {
-          timeIn:[1.0,8.8],
-          timeOut:[9.5,16.5],
-          late:[18.5,22.5],
-          break:[23.0,27.5],
-          idle:[28.5,32.5],
-          total:[33.5,37.5]
-        };
+        // The PDF prints the column labels on a separate row. Identify each
+        // TIME IN heading, then locate the other field headings inside that day.
+        const columnHeaders = items
+          .filter(item => item.y >= 59 && item.y <= 62 && item.x > 70 && item.x < 720)
+          .sort((a,b)=>a.x-b.x);
+
+        const timeInHeaders = [];
+        for(let i=0; i<columnHeaders.length-1; i++){
+          if(columnHeaders[i].text.toUpperCase() === "TIME" &&
+             columnHeaders[i+1].text.toUpperCase() === "IN" &&
+             Math.abs(columnHeaders[i].y-columnHeaders[i+1].y) < 1){
+            timeInHeaders.push(columnHeaders[i]);
+          }
+        }
+
+        if(timeInHeaders.length !== dates.length){
+          throw new Error(
+            `PDF layout check failed: found ${dates.length} date headings but ${timeInHeaders.length} TIME IN columns. No records were imported.`
+          );
+        }
+
+        const dailyColumns = timeInHeaders.map((timeInHeader, dayIndex)=>{
+          const nextStart = timeInHeaders[dayIndex+1]?.x ?? 719.5;
+          const groupHeaders = columnHeaders.filter(
+            item => item.x >= timeInHeader.x && item.x < nextStart
+          );
+
+          const findHeaderX = (label, afterX=timeInHeader.x) => {
+            const found = groupHeaders.find(item =>
+              item.x >= afterX && item.text.toUpperCase() === label
+            );
+            return found ? found.x : null;
+          };
+
+          const timeOutLabel = groupHeaders.find(item =>
+            item.x > timeInHeader.x &&
+            item.text.toUpperCase() === "TIME"
+          );
+          const timeOutX = timeOutLabel ? timeOutLabel.x : null;
+          const lateX = findHeaderX("LATE");
+          const breakX = findHeaderX("BREAK");
+          const idleX = findHeaderX("IDLE");
+          const totalX = findHeaderX("TOTAL");
+
+          if([timeOutX,lateX,breakX,idleX,totalX].some(x=>x===null)){
+            throw new Error(`Could not identify all attendance columns for ${dates[dayIndex]}. No records were imported.`);
+          }
+
+          const starts = [
+            ["timeIn",timeInHeader.x],
+            ["timeOut",timeOutX],
+            ["late",lateX],
+            ["break",breakX],
+            ["idle",idleX],
+            ["total",totalX]
+          ];
+
+          const ranges = {};
+          starts.forEach(([field,x],i)=>{
+            const nextX = starts[i+1]?.[1] ?? nextStart;
+            // Values begin slightly left of their printed column heading.
+            ranges[field] = [Math.max(0,x-1.5),nextX-1.5];
+          });
+
+          return ranges;
+        });
 
         // Employee names are printed on the left side of each attendance row.
         const nameItems = items
@@ -1088,10 +1143,10 @@ function importAttendancePDF(event){
 
           if(!rowItems.length) continue;
 
-          const readField = (base, field) => {
-            const [from,to] = fieldRanges[field];
+          const readField = (day, field) => {
+            const [from,to] = dailyColumns[day][field];
             return rowItems
-              .filter(item => item.x >= base+from && item.x < base+to)
+              .filter(item => item.x >= from && item.x < to)
               .sort((a,b)=>a.x-b.x)
               .map(item=>item.text)
               .join(" ")
@@ -1100,14 +1155,13 @@ function importAttendancePDF(event){
           };
 
           for(let day=0; day<dates.length; day++){
-            const baseX = firstDayBase + day*dayStep;
-            const totalMinutes = pdfDurationToMinutes(readField(baseX,"total"));
+            const totalMinutes = pdfDurationToMinutes(readField(day,"total"));
 
             // Empty days and zero-hour days are not attendance records.
             if(totalMinutes === null || totalMinutes <= 0) continue;
 
-            const timeIn = pdfClockTo24(readField(baseX,"timeIn"));
-            const timeOut = pdfClockTo24(readField(baseX,"timeOut"));
+            const timeIn = pdfClockTo24(readField(day,"timeIn"));
+            const timeOut = pdfClockTo24(readField(day,"timeOut"));
 
             if(!timeIn || !timeOut){
               employeeCounts[employeeName] = employeeCounts[employeeName] || {records:0,warnings:0};
@@ -1115,9 +1169,9 @@ function importAttendancePDF(event){
               continue;
             }
 
-            const lateMinutes = pdfDurationToMinutes(readField(baseX,"late")) || 0;
-            const breakMinutes = pdfDurationToMinutes(readField(baseX,"break")) || 0;
-            const idleMinutes = pdfDurationToMinutes(readField(baseX,"idle")) || 0;
+            const lateMinutes = pdfDurationToMinutes(readField(day,"late")) || 0;
+            const breakMinutes = pdfDurationToMinutes(readField(day,"break")) || 0;
+            const idleMinutes = pdfDurationToMinutes(readField(day,"idle")) || 0;
 
             extracted.push({
               name:employeeName,

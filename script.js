@@ -1017,16 +1017,18 @@ function importAttendancePDF(event){
             width:item.width || 0
           }));
 
-        // Read the date headings and the actual daily column headers from this PDF.
-        // Do not assume a fixed number of days or a fixed horizontal spacing:
-        // this report has 14 daily groups, each wider than the old 17-day layout.
+        // Read date headings from the PDF; the current report has 14 days.
+        // Column-header Y coordinates vary slightly between PDF generators, so
+        // use a generous band rather than an exact 59-62 point window.
         const headerItems = items
-          .filter(item => item.y >= 54 && item.y <= 60 && item.x > 75)
+          .filter(item => item.y >= 50 && item.y <= 75 && item.x > 75)
           .sort((a,b)=>a.x-b.x);
 
-        const headerText = headerItems.map(item=>item.text).join(" ");
+        const headerText = headerItems
+          .filter(item => item.y >= 50 && item.y <= 61)
+          .map(item=>item.text).join(" ");
         const dateMatches = [...headerText.matchAll(
-          /(January|February|March|April|May|June|July|August|September|October|November|December)\s+(?:(?:MONDAY|TUESDAY|WEDNESDAY|THURSDAY|FRIDAY|SATURDAY|SUNDAY)\s+)?(\d{1,2}),\s+(?:LATE\s+)?(\d{4})/gi
+          /(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2}),\s+(\d{4})/gi
         )];
 
         const dates = dateMatches.map(match=>{
@@ -1038,20 +1040,38 @@ function importAttendancePDF(event){
           throw new Error("Could not read the daily date headings. Please use the team-summary DTR PDF format.");
         }
 
-        // The PDF prints the column labels on a separate row. Identify each
-        // TIME IN heading, then locate the other field headings inside that day.
+        // PDF.js may return a header as "TIME IN" in one text item or as
+        // separate "TIME" and "IN" items. Normalize both representations.
         const columnHeaders = items
-          .filter(item => item.y >= 59 && item.y <= 62 && item.x > 70 && item.x < 720)
+          .filter(item => item.y >= 50 && item.y <= 75 && item.x > 70 && item.x < 720)
           .sort((a,b)=>a.x-b.x);
 
+        const labelStartX = (headers, label, minX=-Infinity) => {
+          const wanted = label.toUpperCase();
+          for(let i=0; i<headers.length; i++){
+            const current = headers[i];
+            const currentText = current.text.toUpperCase().replace(/\s+/g," ").trim();
+            if(current.x >= minX && currentText === wanted) return current.x;
+
+            const next = headers[i+1];
+            if(next && current.x >= minX &&
+               currentText === wanted.split(" ")[0] &&
+               next.text.toUpperCase().trim() === wanted.split(" ")[1] &&
+               Math.abs(current.y-next.y) < 1.5){
+              return current.x;
+            }
+          }
+          return null;
+        };
+
         const timeInHeaders = [];
-        for(let i=0; i<columnHeaders.length-1; i++){
-          if(columnHeaders[i].text.toUpperCase() === "TIME" &&
-             columnHeaders[i+1].text.toUpperCase() === "IN" &&
-             Math.abs(columnHeaders[i].y-columnHeaders[i+1].y) < 1){
-            timeInHeaders.push(columnHeaders[i]);
+        for(let i=0; i<columnHeaders.length; i++){
+          const x = labelStartX(columnHeaders.slice(i), "TIME IN");
+          if(x !== null && !timeInHeaders.some(h=>Math.abs(h.x-x)<2)){
+            timeInHeaders.push({x, y:columnHeaders[i].y});
           }
         }
+        timeInHeaders.sort((a,b)=>a.x-b.x);
 
         if(timeInHeaders.length !== dates.length){
           throw new Error(
@@ -1065,18 +1085,10 @@ function importAttendancePDF(event){
             item => item.x >= timeInHeader.x && item.x < nextStart
           );
 
-          const findHeaderX = (label, afterX=timeInHeader.x) => {
-            const found = groupHeaders.find(item =>
-              item.x >= afterX && item.text.toUpperCase() === label
-            );
-            return found ? found.x : null;
-          };
+          const findHeaderX = label =>
+            labelStartX(groupHeaders, label, timeInHeader.x);
 
-          const timeOutLabel = groupHeaders.find(item =>
-            item.x > timeInHeader.x &&
-            item.text.toUpperCase() === "TIME"
-          );
-          const timeOutX = timeOutLabel ? timeOutLabel.x : null;
+          const timeOutX = findHeaderX("TIME OUT");
           const lateX = findHeaderX("LATE");
           const breakX = findHeaderX("BREAK");
           const idleX = findHeaderX("IDLE");
@@ -1098,7 +1110,6 @@ function importAttendancePDF(event){
           const ranges = {};
           starts.forEach(([field,x],i)=>{
             const nextX = starts[i+1]?.[1] ?? nextStart;
-            // Values begin slightly left of their printed column heading.
             ranges[field] = [Math.max(0,x-1.5),nextX-1.5];
           });
 

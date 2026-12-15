@@ -1080,7 +1080,7 @@ function importAttendancePDF(event){
         }
 
         const dailyColumns = timeInHeaders.map((timeInHeader, dayIndex)=>{
-          const nextStart = timeInHeaders[dayIndex+1]?.x ?? 719.5;
+          const nextStart = timeInHeaders[dayIndex+1]?.x ?? 716.0; // stop before weekly summary columns
           const groupHeaders = columnHeaders.filter(
             item => item.x >= timeInHeader.x && item.x < nextStart
           );
@@ -1148,7 +1148,7 @@ function importAttendancePDF(event){
           // but exclude the weekly summary columns at the far right.
           const rowItems = items.filter(item =>
             item.x >= 69.5 &&
-            item.x < 719.5 &&
+            item.x < 716.0 && // exclude weekly summary columns after the 14th daily group
             Math.abs(item.y-nameRow.y) < 1.0
           );
 
